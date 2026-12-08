@@ -5,7 +5,7 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from manifest_generator import Fastq, ManifestParser
+from manifest_generator import Fastq, handle_duplicates
 
 # ─────────────────────────────────────────────
 # Fixtures
@@ -132,16 +132,13 @@ class TestFastq:
 
 class TestManifestParserDuplicateDetection:
     def test_no_duplicates_long(self, long_df):
-        parser = ManifestParser(long_df, "long", "error")
-        assert parser._detect_duplicates() == (False, 0)
+        assert len(handle_duplicates(long_df, "long", "error")) == 2
 
     def test_no_duplicates_short(self, short_df):
-        parser = ManifestParser(short_df, "short", "error")
-        assert parser._detect_duplicates() == (False, 0)
+        assert len(handle_duplicates(short_df, "short", "error")) == 2
 
     def test_no_duplicates_hybrid(self, hybrid_df):
-        parser = ManifestParser(hybrid_df, "hybrid", "error")
-        assert parser._detect_duplicates() == (False, 0)
+        assert len(handle_duplicates(hybrid_df, "hybrid", "error")) == 1
 
     def test_detects_duplicate_long(self):
         df = pd.DataFrame(
@@ -151,10 +148,10 @@ class TestManifestParserDuplicateDetection:
                 "genome_size": [pd.NA, pd.NA],
             }
         )
-        parser = ManifestParser(df, "long", "warn")
-        has_dup, n = parser._detect_duplicates()
-        assert has_dup is True
-        assert n > 0
+        result = handle_duplicates(df, "long", "warn")
+        assert len(result) == 2
+        assert result["ID"].to_list() == ["sample_1", "sample_1"]
+        assert result["long_fastq"].to_list() == [LONG_1, LONG_1]
 
     def test_detects_duplicate_short(self):
         df = pd.DataFrame(
@@ -164,11 +161,11 @@ class TestManifestParserDuplicateDetection:
                 "R2": [None, None, SHORT_R2],
             }
         )
-        parser = ManifestParser(df, "short", "warn")
-        has_dup, n = parser._detect_duplicates()
-        assert has_dup is True
-        assert n > 0
-
+        result = handle_duplicates(df, "short", "warn")
+        assert len(result) == 2
+        assert result["ID"].to_list() == ["sample_1", "sample_1"]
+        assert result["R1"].to_list() == [SHORT_R1, SHORT_R1]
+        assert result["R2"].to_list() == [SHORT_R2, SHORT_R2]
 
 # ─────────────────────────────────────────────
 # ManifestParser — handle_duplicates methods
@@ -184,36 +181,25 @@ class TestManifestParserHandleDuplicates:
                 "genome_size": [pd.NA, pd.NA, pd.NA],
             }
         )
-        parser = ManifestParser(df=df, mode="long", method="error")
         with pytest.raises(SystemExit):
-            parser.handle_duplicates()
-
-    def test_warn_returns_df(self, short_df):
-        dup_df = pd.concat([short_df, short_df])
-        parser = ManifestParser(df=dup_df, mode="short", method="warn")
-        result = parser.handle_duplicates()
-        assert isinstance(result, pd.DataFrame)
+            handle_duplicates(df, "short", "error")
 
     def test_drop_deduplicates(self, short_df):
         dup_df = pd.concat([short_df, short_df])
-        parser = ManifestParser(df=dup_df, mode="short", method="drop")
-        result = parser.handle_duplicates()
+        result = handle_duplicates(dup_df, "short", "drop")
         assert result["ID"].duplicated().sum() == 0
 
     def test_no_duplicate_short_collapses(self, short_df):
-        parser = ManifestParser(df=short_df, mode="short", method="error")
-        result = parser.handle_duplicates()
+        result = handle_duplicates(short_df, "short", "error")
         assert "sample_1" in result["ID"].values
         assert list(result.columns) == ["ID", "R1", "R2"]
 
     def test_no_duplicate_long_collapses(self, long_df):
-        parser = ManifestParser(df=long_df, mode="long", method="error")
-        result = parser.handle_duplicates()
+        result = handle_duplicates(long_df, "long", "error")
         assert len(result) == 2
 
     def test_no_duplicate_hybrid_collapses(self, hybrid_df):
-        parser = ManifestParser(df=hybrid_df, mode="hybrid", method="error")
-        result = parser.handle_duplicates()
+        result = handle_duplicates(hybrid_df, "hybrid", "error")
         assert "sample_1" in result["ID"].values
 
 

@@ -99,11 +99,7 @@ class Fastq:
         }
 
 class Fasta:
-    def __init__(
-        self,
-        path: str | Path,
-        ID: str | None = None,
-    ) -> None:
+    def __init__(self, path: str | Path, ID: str | None = None) -> None:
         self.path = Path(path)
         self.ID = ID
 
@@ -123,83 +119,24 @@ class Fasta:
             "fasta": self.path,
         }
 
-class ManifestParser:
-    def __init__(self, df: pd.DataFrame, mode: str, method: str) -> None:
-        self.df = df
-        self.mode = mode
-        self.method = method
+class CustomExt:
+    def __init__(self, path: str | Path, ext: str, ID: str | None = None) -> None:
+        self.path = Path(path)
+        self.ext = ext.lstrip(".")
+        self.ID = ID
 
-    def _detect_duplicates(self) -> tuple[bool, int]:
-        """Helper function to determine whether manifest contains duplicates"""
-        id_list = self.df["ID"].to_list()
-        id_set = set(id_list)
+    def _get_custom_id(self) -> str:
+        """Remove custom extension from file name and get ID"""
+        name = self.path.name
+        if name.endswith(self.ext):
+            return name[: -len(self.ext) - 1]
+        return name
 
-        n_list = len(id_list)
-        n_set = len(id_set)
-
-        multipliers = {"long": 1, "short": 2, "hybrid": 3, "fasta": 1}
-        expected = multipliers[self.mode] * n_set
-        n_dup = max(0, n_list - expected)
-
-        if n_list != expected and n_dup > 0:
-            return (True, n_dup)
-        else:
-            return (False, 0)
-
-    def _no_duplicates(self) -> pd.DataFrame:
-        """Handle case where no duplicates are found"""
-        manifest_df = self.df.groupby("ID", as_index=False).first()  # Collapse DataFrame
-        if self.mode != "short" and self.mode != "fasta":
-            manifest_df = manifest_df.dropna(subset=["long_fastq"])
-        else:
-            manifest_df = manifest_df.dropna()
-        return manifest_df
-
-    def _pair_reads(self) -> pd.DataFrame:
-        """Pair short and hybrid reads"""
-        cols = {"R1": "R1", "R2": "R2"}
-        if self.mode == "hybrid":
-            cols["long_fastq"] = "long_fastq"
-
-        dfs = [self.df[["ID", col]].sort_values(col).dropna() for col in cols]
-
-        merged = dfs[0]
-        for df in dfs[1:]:
-            merged = merged.merge(df, on="ID", how="outer")
-        return merged
-
-    def _duplicate_handling_workflow(self, n_dup: int) -> pd.DataFrame | None:
-        """Subworkflow for duplicate handling"""
-        if self.method == "error":
-            logging.error(f"Detected {n_dup} unacceptable duplicates, aborting...")
-            sys.exit(1)
-
-        df = self.df
-        if self.mode != "long" and self.mode != "fasta":
-            paired_df = self._pair_reads()
-            df = paired_df
-
-        if self.method == "warn":
-            logging.warning(f"Manifest contains {n_dup} duplicates")
-            return df
-        if self.method == "drop":
-            logging.warning(f"Dropping {n_dup} duplicates from manifest")
-            return df.groupby("ID", as_index=False).first()
-
-    def handle_duplicates(self) -> pd.DataFrame | None:
-        """Handle duplicates based on user specified method"""
-        incidence = self._detect_duplicates()
-        presence = incidence[0]
-        n_dup = incidence[1]
-
-        if presence:
-            return self._duplicate_handling_workflow(n_dup)
-        else:
-            return self._no_duplicates()
-
-    def publish_duplicates(self) -> None:
-        """Publish csv containing duplicates"""
-        pass
+    def to_dict(self) -> dict:
+        """Create a dictionary of class properties for addition to DataFrame"""
+        if self.ID is None:
+            self.ID = self._get_custom_id()
+        return {"ID": self.ID, self.ext: self.path}
 
 
 def setup_logging(verbose: bool) -> None:
@@ -262,9 +199,16 @@ def parse_args():
         "-m",
         "--mode",
         type=str,
-        choices=["short", "long", "hybrid", "fasta"],
+        choices=["short", "long", "hybrid", "fasta", "custom"],
         default="short",
         help="Build a short, long, hybrid or fasta manifest (default = short)",
+    )
+    flags.add_argument(
+        "-c",
+        "--custom_ext",
+        type=str,
+        default=None,
+        help="File extension for building custom manifests (e.g. '.gff3')"
     )
     flags.add_argument(
         "-o",
@@ -351,11 +295,11 @@ def validate_args(args) -> argparse.Namespace:
 
     if args.mode == "hybrid" and not args.from_paths_id:
         logging.error("Hybrid manifests can only be built from --from_paths_id")
-        sys.exit(1)
+        sys.exit(2)
 
     if args.from_paths_id and args.mode != "hybrid":
         logging.error("'--from_paths_id' is only for hybrid manifests, please try again with '--from_paths'")
-        sys.exit(1)
+        sys.exit(2)
 
     if args.genome_size:
         try:
@@ -364,10 +308,14 @@ def validate_args(args) -> argparse.Namespace:
             logging.error(f"Could not run lrge, please load lrge and try again -> {e}")
             sys.exit(1)
 
+    if args.mode == "custom" and not args.custom_ext:
+        logging.error("--custom_ext is required for the custom mode, please try again with '--custom_ext <suffix>'")
+        sys.exit(2)
+
     return args
 
 
-def get_headers(mode: str) -> list[str]:
+def get_headers(mode: str, custom_ext: str | None) -> list[str]:
     """
     Get headers for dataframe
 
@@ -385,9 +333,12 @@ def get_headers(mode: str) -> list[str]:
         return ["ID", "R1", "R2", "long_fastq", "genome_size"]
     if mode == "fasta":
         return ["ID", "fasta"]
+    if mode == "custom":
+        header = custom_ext[1:] if custom_ext.startswith(".") else custom_ext
+        return ["ID", header]
 
 
-def walk(root: Path, max_depth: int, file_type: str) -> list[Path]:
+def walk(root: Path, max_depth: int, file_type: str, custom_ext: str | None) -> list[Path]:
     """
     Search director(y/ies) for {file_type} files
 
@@ -409,32 +360,97 @@ def walk(root: Path, max_depth: int, file_type: str) -> list[Path]:
         if depth >= max_depth:
             dirs[:] = []
 
-        ext = FASTQ_EXT if file_type == "fastq" else FASTA_EXT
+        if file_type == "fastq":
+            ext = FASTQ_EXT
+        elif file_type == "fasta":
+            ext = FASTA_EXT
+        elif file_type == "custom":
+            ext = custom_ext
 
         for f in files:
             if f.endswith(ext):
-                fast_files.append(Path(path) / f)
+                fast_files.append(Path(path) / f)    
     return fast_files
 
 
-def collect_files(dir_list: list[Path], max_depth: int, file_type: str) -> list[Path]:
-    """
-    Wrapper for walk function
+def handle_duplicates(df: pd.DataFrame, mode: str, method: str) -> pd.DataFrame:
+    id_list = df["ID"].to_list()
+    id_set = set(id_list)
 
-    Args:
-        dir_list: List of directories to search
-        max_depth: Max depth for recursive dir search
-        file_type: Type of files to search for
+    n_list = len(id_list)
+    n_set = len(id_set)
 
-    Returns:
-        files: List of files found in directories
-    """
-    files = []
+    multipliers = {"long": 1, "short": 2, "hybrid": 3, "fasta": 1, "custom": 1}
+    expected = multipliers[mode] * n_set
+    n_dup = max(0, n_list - expected)
+
+    if n_list != expected and n_dup > 0:
+        if method == "error":
+            logging.error(f"Detected {n_dup} unacceptable duplicates, aborting...")
+            sys.exit(1)
+
+        if mode == "short" or mode == "hybrid": # pair reads
+            cols = {"R1": "R1", "R2": "R2"}
+            if mode == "hybrid":
+                cols["long_fastq"] = "long_fastq"
+            
+            dfs = [df[["ID", col]].sort_values(col).dropna() for col in cols]
+
+            merged = dfs[0]
+            for df in dfs[1:]:
+                merged = merged.merge(df, on="ID", how="outer")
+            
+            new_df = merged
+        else:
+            new_df = df
+
+        if method == "warn":
+            logging.warning(f"Manifest contains {n_dup} duplicates")
+            return new_df
+
+        if method == "drop":
+            logging.warning(f"Dropping {n_dup} duplicates from manifest")
+            return new_df.groupby("ID", as_index=False).first()         
+        
+    else:
+        manifest_df = df.groupby("ID", as_index=False).first()
+        if mode == "long" or mode == "hybrid":
+            manifest_df = manifest_df.dropna(subset=["long_fastq"])
+        else:
+            manifest_df = manifest_df.dropna()
+        return manifest_df
+
+
+def collect_files(dir_list: list[Path], max_depth: int, file_type: str, custom_ext: str | None) -> list[Path]:
+    """Wrapper for walk function"""
+    file_list = []
     for dir in dir_list:
-        fast_files = walk(dir, max_depth, file_type)
-        files += fast_files
-    return files
+        files = walk(dir, max_depth, file_type, custom_ext)
+        file_list += files
+    return file_list
 
+
+def gather_files(args: argparse.Namespace, file_type: str) -> list:
+    """Gather all files from all input sources"""
+    file_list = []
+
+    if args.from_dir: # add files to file_list
+        file_list += collect_files(args.from_dir, 0, file_type, args.custom_ext)
+
+    if args.from_dir_recursive: # add files to file_list
+        file_list += collect_files(args.from_dir_recursive, args.max_depth, file_type, args.custom_ext)
+
+    if args.from_paths: # add files to file_list
+        with open(args.from_paths) as f:
+            file_list += [line.strip() for line in f]
+
+    if args.from_paths_id:
+        id_paths = pd.read_csv(args.from_paths_id)
+        for _, row in id_paths.iterrows():
+            file_list.append((row["ID"], row["path"]))
+    
+    return file_list
+    
 
 def main():
     """
@@ -443,7 +459,7 @@ def main():
     Step 1: Collect a list of fast(q/a) file paths from all input flags
 
     Step 2: Initialise DataFrame and loop over main_list:
-        - Extract ID and assign file type (R1, R2, long_fastq, fasta)
+        - Extract ID and assign file type (R1, R2, long_fastq, fasta, custom)
         - Insert information into DataFrame
 
     Step 3: Check dataframe for duplicates and missing values
@@ -455,63 +471,46 @@ def main():
     validate_args(args)
     args.outdir.mkdir(parents=True, exist_ok=True)
 
-    file_type = "fastq" if args.mode != "fasta" else "fasta"
+    if args.mode == "fasta":
+        file_type = "fasta"
+    elif args.mode == "custom":
+        file_type = "custom"
+    else:
+        file_type = "fastq"
 
-    """
-    Step 1
-    """
-    logging.info("Step 1: Gather " + file_type + "'s")
+    logging.info("Step 1: Gather " + file_type + " files")
 
-    fast_list = []
+    file_list = gather_files(args, file_type)
 
-    if args.from_dir:  # add fast(q/a)'s to fast_list
-        fast_list += collect_files(args.from_dir, 0, file_type)
-
-    if args.from_dir_recursive:  # add fast(q/a)'s to fast_list
-        fast_list += collect_files(args.from_dir_recursive, args.max_depth, file_type)
-
-    if args.from_paths:  # add fast(q/a)'s to fast_list
-        with open(args.from_paths) as f:
-            fast_list += [line.strip() for line in f]
-
-    if args.from_paths_id:
-        id_paths = pd.read_csv(args.from_paths_id)
-        for _, row in id_paths.iterrows():
-            fast_list.append((row["ID"], row["path"]))
-
-    """
-    Step 2
-    """
-    logging.info("Step 2: Assign fast(q/a) properties")
+    logging.info(f"Step 2: Assign {args.mode} properties")
 
     rows = []
-    for f in fast_list:
+    for f in file_list:
         if args.mode == "fasta":
             file = Fasta(path=f)
+        elif args.mode == "custom":
+            file = CustomExt(path=f, ext=args.custom_ext)
         elif args.mode != "hybrid":
             file = Fastq(path=f)
         else:
             file = Fastq(ID=f[0], path=f[1])
 
-        if args.mode != "fasta":
+        if args.mode != "fasta" and args.mode != "custom":
             file.assign_properties(args.mode)
 
         if args.genome_size:
-            logging.info(f"Estimating genome size for {file.ID}") # estimate genome size should move to separate function
+            logging.info(f"Estimating genome size for {file.ID}")
             size = file.estimate_genome_size(args.threads)
             file.genome_size = size
 
         rows.append(file.to_dict()) # both Fasta and Fastq classes have 'to_dict' method
 
-    headers = get_headers(args.mode)
+    headers = get_headers(args.mode, args.custom_ext)
     df = pd.DataFrame(rows, columns=headers).sort_values("ID")
 
-    """
-    Step 3
-    """
     logging.info("Step 3: Process DataFrame")
 
-    df = ManifestParser(df, args.mode, args.duplicate_handling).handle_duplicates() # ManifestParser class to move to sep function
+    df = handle_duplicates(df, args.mode, args.duplicate_handling)
 
     if df.empty:
         logging.error("Final manifest contains no data, exiting...")
