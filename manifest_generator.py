@@ -141,13 +141,13 @@ class CustomExt:
 
 def setup_logging(verbose: bool) -> None:
     level = logging.DEBUG if verbose else logging.INFO
-
     logging.basicConfig(
         level=level,
         format="%(asctime)s - %(levelname)s - %(message)s",
         force=True,
     )
-    logging.info("Logging initialized.")
+
+    logging.info("Logging initialised...")
 
 
 class CustomFormatter(argparse.RawDescriptionHelpFormatter):
@@ -373,6 +373,64 @@ def walk(root: Path, max_depth: int, file_type: str, custom_ext: str | None) -> 
     return fast_files
 
 
+def collect_files(dir_list: list[Path], max_depth: int, file_type: str, custom_ext: str | None) -> list[Path]:
+    """Wrapper for walk function"""
+    file_list = []
+    for dir in dir_list:
+        files = walk(dir, max_depth, file_type, custom_ext)
+        file_list += files
+    return file_list
+
+
+def gather_files(args: argparse.Namespace, file_type: str) -> list:
+    """Gather all files from all input sources"""
+    file_list = []
+
+    if args.from_dir: # add files to file_list
+        file_list += collect_files(args.from_dir, 0, file_type, args.custom_ext)
+
+    if args.from_dir_recursive: # add files to file_list
+        file_list += collect_files(args.from_dir_recursive, args.max_depth, file_type, args.custom_ext)
+
+    if args.from_paths: # add files to file_list
+        with open(args.from_paths) as f:
+            file_list += [line.strip() for line in f]
+
+    if args.from_paths_id:
+        id_paths = pd.read_csv(args.from_paths_id)
+        for _, row in id_paths.iterrows():
+            file_list.append((row["ID"], row["path"]))
+    
+    return file_list
+
+
+def build_df(args: argparse.Namespace, file_list: list) -> pd.DataFrame:
+    rows = []
+    for f in file_list:
+        if args.mode == "fasta":
+            file = Fasta(path=f)
+        elif args.mode == "custom":
+            file = CustomExt(path=f, ext=args.custom_ext)
+        elif args.mode != "hybrid":
+            file = Fastq(path=f)
+        else:
+            file = Fastq(ID=f[0], path=f[1])
+
+        if args.mode != "fasta" and args.mode != "custom":
+            file.assign_properties(args.mode)
+
+        if args.genome_size:
+            logging.info(f"Estimating genome size for {file.ID}")
+            size = file.estimate_genome_size(args.threads)
+            file.genome_size = size
+
+        rows.append(file.to_dict()) # both Fasta and Fastq classes have 'to_dict' method
+
+    headers = get_headers(args.mode, args.custom_ext)
+    df = pd.DataFrame(rows, columns=headers).sort_values("ID")
+    return df
+
+
 def handle_duplicates(df: pd.DataFrame, mode: str, method: str) -> pd.DataFrame:
     id_list = df["ID"].to_list()
     id_set = set(id_list)
@@ -419,44 +477,13 @@ def handle_duplicates(df: pd.DataFrame, mode: str, method: str) -> pd.DataFrame:
         else:
             manifest_df = manifest_df.dropna()
         return manifest_df
-
-
-def collect_files(dir_list: list[Path], max_depth: int, file_type: str, custom_ext: str | None) -> list[Path]:
-    """Wrapper for walk function"""
-    file_list = []
-    for dir in dir_list:
-        files = walk(dir, max_depth, file_type, custom_ext)
-        file_list += files
-    return file_list
-
-
-def gather_files(args: argparse.Namespace, file_type: str) -> list:
-    """Gather all files from all input sources"""
-    file_list = []
-
-    if args.from_dir: # add files to file_list
-        file_list += collect_files(args.from_dir, 0, file_type, args.custom_ext)
-
-    if args.from_dir_recursive: # add files to file_list
-        file_list += collect_files(args.from_dir_recursive, args.max_depth, file_type, args.custom_ext)
-
-    if args.from_paths: # add files to file_list
-        with open(args.from_paths) as f:
-            file_list += [line.strip() for line in f]
-
-    if args.from_paths_id:
-        id_paths = pd.read_csv(args.from_paths_id)
-        for _, row in id_paths.iterrows():
-            file_list.append((row["ID"], row["path"]))
-    
-    return file_list
     
 
 def main():
     """
     Step 0: Parse args and setup logging
 
-    Step 1: Collect a list of fast(q/a) file paths from all input flags
+    Step 1: Collect a list of file paths from all input flags
 
     Step 2: Initialise DataFrame and loop over main_list:
         - Extract ID and assign file type (R1, R2, long_fastq, fasta, custom)
@@ -465,9 +492,7 @@ def main():
     Step 3: Check dataframe for duplicates and missing values
     """
     args = parse_args()
-
     setup_logging(args.verbose)
-
     validate_args(args)
     args.outdir.mkdir(parents=True, exist_ok=True)
 
@@ -478,38 +503,19 @@ def main():
     else:
         file_type = "fastq"
 
-    logging.info("Step 1: Gather " + file_type + " files")
+    dirs = []
+    for x in [args.from_dir, args.from_dir_recursive, args.from_paths, args.from_paths_id]:
+        if x:
+            for y in x:
+                dirs.append(y)
+                
+    logging.info(f"Searching for files in: {' '.join([d for d in dirs])}")
 
     file_list = gather_files(args, file_type)
 
-    logging.info(f"Step 2: Assign {args.mode} properties")
+    logging.info(f"Found {len(file_list)} valid files...")
 
-    rows = []
-    for f in file_list:
-        if args.mode == "fasta":
-            file = Fasta(path=f)
-        elif args.mode == "custom":
-            file = CustomExt(path=f, ext=args.custom_ext)
-        elif args.mode != "hybrid":
-            file = Fastq(path=f)
-        else:
-            file = Fastq(ID=f[0], path=f[1])
-
-        if args.mode != "fasta" and args.mode != "custom":
-            file.assign_properties(args.mode)
-
-        if args.genome_size:
-            logging.info(f"Estimating genome size for {file.ID}")
-            size = file.estimate_genome_size(args.threads)
-            file.genome_size = size
-
-        rows.append(file.to_dict()) # both Fasta and Fastq classes have 'to_dict' method
-
-    headers = get_headers(args.mode, args.custom_ext)
-    df = pd.DataFrame(rows, columns=headers).sort_values("ID")
-
-    logging.info("Step 3: Process DataFrame")
-
+    df = build_df(args, file_list)
     df = handle_duplicates(df, args.mode, args.duplicate_handling)
 
     if df.empty:
