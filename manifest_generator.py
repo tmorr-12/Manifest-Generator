@@ -405,6 +405,7 @@ def gather_files(args: argparse.Namespace, file_type: str) -> list:
 
 
 def build_df(args: argparse.Namespace, file_list: list) -> pd.DataFrame:
+    """Build a DataFrame from all gathered files"""
     rows = []
     for f in file_list:
         if args.mode == "fasta":
@@ -508,7 +509,7 @@ def main():
         if x:
             for y in x:
                 dirs.append(y)
-                
+
     logging.info(f"Searching for files in: {' '.join([d for d in dirs])}")
 
     file_list = gather_files(args, file_type)
