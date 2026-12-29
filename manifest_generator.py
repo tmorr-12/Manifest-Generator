@@ -192,6 +192,11 @@ def parse_args():
         type=Path,
         help="Create a manifest from a csv with ID and read paths (required for hybrid manifests)",
     )
+    usage.add_argument(
+        "--manifests",
+        nargs="+",
+        help="List of manifest's to join if using 'join' mode"
+    )
 
     flags = parser.add_argument_group("flags")
 
@@ -199,7 +204,7 @@ def parse_args():
         "-m",
         "--mode",
         type=str,
-        choices=["short", "long", "hybrid", "fasta", "custom"],
+        choices=["short", "long", "hybrid", "fasta", "custom", "join"],
         default="short",
         help="Build a short, long, hybrid or fasta manifest (default = short)",
     )
@@ -480,37 +485,21 @@ def handle_duplicates(df: pd.DataFrame, mode: str, method: str) -> pd.DataFrame:
         return manifest_df
     
 
-def main():
+def manifest_workflow(args):
     """
     Step 0: Parse args and setup logging
-
     Step 1: Collect a list of file paths from all input flags
-
     Step 2: Initialise DataFrame and loop over main_list:
         - Extract ID and assign file type (R1, R2, long_fastq, fasta, custom)
         - Insert information into DataFrame
-
     Step 3: Check dataframe for duplicates and missing values
     """
-    args = parse_args()
-    setup_logging(args.verbose)
-    validate_args(args)
-    args.outdir.mkdir(parents=True, exist_ok=True)
-
     if args.mode == "fasta":
         file_type = "fasta"
     elif args.mode == "custom":
         file_type = "custom"
     else:
         file_type = "fastq"
-
-    dirs = []
-    for x in [args.from_dir, args.from_dir_recursive, args.from_paths, args.from_paths_id]:
-        if x:
-            for y in x:
-                dirs.append(y)
-
-    logging.info(f"Searching for files in: {' '.join([d for d in dirs])}")
 
     file_list = gather_files(args, file_type)
 
@@ -534,6 +523,32 @@ def main():
     df.to_csv(outfile, index=False)
 
     logging.info("Done! Thank you for using manifest generator")
+
+
+def join_manifests(args):
+    """Inner join multiple manifests based on ID"""
+    dfs = []
+    for manifest in args.manifests:
+        df = pd.read_csv(manifest)
+        dfs.append(df)
+    
+    indexed_dfs = [df.set_index('id') for df in dfs]
+    joined_df = pd.concat(indexed_dfs, axis=1, join='outer').reset_index()
+
+    outfile = args.outdir / f"{args.name}"
+    joined_df.to_csv(outfile, index=False)
+
+
+def main():
+    args = parse_args()
+    setup_logging(args.verbose)
+    validate_args(args)
+    args.outdir.mkdir(parents=True, exist_ok=True)
+
+    if args.mode == "join":
+        join_manifests(args)
+    else:
+        manifest_workflow(args)
 
 
 if __name__ == "__main__":

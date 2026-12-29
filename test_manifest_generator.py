@@ -210,8 +210,7 @@ class TestManifestParserHandleDuplicates:
 
 class TestInputOptions:
     def run_manifest(self, tmp_path, extra_args):
-        subprocess.run(
-            [
+        cmd = [
                 "python",
                 "manifest_generator.py",
                 "--outdir",
@@ -219,11 +218,9 @@ class TestInputOptions:
                 "--name",
                 "manifest.csv",
                 *extra_args,
-            ],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
+            ]
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        assert result.returncode == 0, f"STDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
         return pd.read_csv(tmp_path / "manifest.csv")
 
     def assert_manifest(self, manifest, expected_columns, expected_ids):
@@ -301,7 +298,7 @@ class TestInputOptions:
         manifest = self.run_manifest(tmp_path, ["--from_paths", str(paths_file), "--mode", "long"])
         self.assert_manifest(manifest, ["ID", "long_fastq", "genome_size"], ["sampleA", "sampleB"])
 
-    def test_hyrbid_from_paths_id(self, tmp_path):
+    def test_hybrid_from_paths_id(self, tmp_path):
         for name in [
             "sampleA_R1.fastq.gz",
             "sampleA_R2.fastq.gz",
