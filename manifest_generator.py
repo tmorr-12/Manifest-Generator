@@ -23,122 +23,6 @@ R2_PATTERN = re.compile(r"(?:_R?2)(?:_[\w]+)?$")
 TIMESTAMP = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
 
 
-class Fastq:
-    def __init__(
-        self,
-        path: str | Path,
-        ID: str | None = None,
-        R1: Path | None = None,
-        R2: Path | None = None,
-        long_fastq: Path | None = None,
-        genome_size: int | NAType = pd.NA,
-    ) -> None:
-        self.path = Path(path)
-        self.ID = ID
-        self.R1 = R1
-        self.R2 = R2
-        self.long_fastq = long_fastq
-        self.genome_size = genome_size
-
-    def _strip_extensions(self) -> str:
-        """Remove extensions from file name"""
-        name = self.path.name
-        for ext in sorted(FASTQ_EXT, key=len, reverse=True):  # longest first, e.g. .fastq.gz before .gz
-            if name.endswith(ext):
-                return name[: -len(ext)]
-        return name
-
-    def _get_id(self) -> None:
-        """Get read ID"""
-        name = self._strip_extensions()
-        name = R1_PATTERN.sub("", name)
-        name = R2_PATTERN.sub("", name)
-        self.ID = name
-
-    def _detect_read_type(self) -> str:
-        """Assign short reads to either R1 or R2, else assign long read"""
-        name = self._strip_extensions()
-        if R1_PATTERN.search(name):
-            return "R1"
-        if R2_PATTERN.search(name):
-            return "R2"
-        return "long_fastq"
-
-    def estimate_genome_size(self, threads: int) -> int | None:
-        """For use in long/hybrid manifests"""
-        try:
-            result = subprocess.run(
-                ["lrge", "-t", f"{threads}", f"{self.path}"], check=True, text=True, capture_output=True
-            )
-            lines = result.stdout.strip().splitlines()
-            return int(lines[-1])
-        except subprocess.CalledProcessError as e:
-            logging.warning(f"lrge process failed with exit status {e.returncode}: {e.cmd}")
-
-    def assign_properties(self, mode) -> None:
-        """Fill out class properties"""
-        if mode != "hybrid":
-            self._get_id()
-
-        read_type = self._detect_read_type()
-        if read_type == "R1":
-            self.R1 = self.path
-        elif read_type == "R2":
-            self.R2 = self.path
-        elif read_type == "long_fastq":
-            self.long_fastq = self.path
-
-    def to_dict(self) -> dict:
-        """Create a dictionary of class properties for addition to DataFrame"""
-        return {
-            "ID": self.ID,
-            "R1": self.R1,
-            "R2": self.R2,
-            "long_fastq": self.long_fastq,
-            "genome_size": self.genome_size,
-        }
-
-class Fasta:
-    def __init__(self, path: str | Path, ID: str | None = None) -> None:
-        self.path = Path(path)
-        self.ID = ID
-
-    def _get_fasta_id(self) -> str:
-        """Remove extensions from file name and get ID"""
-        name = self.path.name
-        for ext in sorted(FASTA_EXT, key=len, reverse=True):  # longest first, e.g. .fasta.gz before .gz
-            if name.endswith(ext):
-                return name[: -len(ext)]
-        return name
-
-    def to_dict(self) -> dict:
-        """Create a dictionary of class properties for addition to DataFrame"""
-        self.ID = self._get_fasta_id()
-        return {
-            "ID": self.ID,
-            "fasta": self.path,
-        }
-
-class CustomExt:
-    def __init__(self, path: str | Path, ext: str, ID: str | None = None) -> None:
-        self.path = Path(path)
-        self.ext = ext.lstrip(".")
-        self.ID = ID
-
-    def _get_custom_id(self) -> str:
-        """Remove custom extension from file name and get ID"""
-        name = self.path.name
-        if name.endswith(self.ext):
-            return name[: -len(self.ext) - 1]
-        return name
-
-    def to_dict(self) -> dict:
-        """Create a dictionary of class properties for addition to DataFrame"""
-        if self.ID is None:
-            self.ID = self._get_custom_id()
-        return {"ID": self.ID, self.ext: self.path}
-
-
 def setup_logging(verbose: bool) -> None:
     level = logging.DEBUG if verbose else logging.INFO
     logging.basicConfig(
@@ -237,6 +121,7 @@ def parse_args():
         help="Set the maximum tree depth for --from_dir_recursive",
     )
     flags.add_argument(
+        "-g",
         "--genome_size",
         action="store_true",
         help="Enable genome size estimation for long read",
@@ -249,6 +134,7 @@ def parse_args():
         help="Number of threads used for genome size estimation (default = 1)",
     )
     flags.add_argument(
+        "-D",
         "--duplicate_handling",
         type=str,
         choices=["drop", "warn", "error"],
@@ -265,19 +151,12 @@ def parse_args():
 
 
 def validate_args(args) -> argparse.Namespace:
-    """
-    Helper function to validate command line arguments
+    """Helper function to validate command line arguments"""
+    if args.mode == "join" and not args.manifests:
+        logging.error("please supply manifests to join with --manifests 'manifest_1' 'manifest_2' '...' ")
+        sys.exit(2)
 
-    Args:
-        args: User supplied CLI arguments
-
-    Returns:
-        args
-
-    Raises:
-        Will run sys.exit(2) upon failed argument validation
-    """
-    if not any([args.from_dir, args.from_dir_recursive, args.from_paths, args.from_paths_id]):
+    if not any([args.from_dir, args.from_dir_recursive, args.from_paths, args.from_paths_id]) and args.mode != "join":
         logging.error("one of --from_dirs, --from_dir_recursive, --from_paths or --from_paths_id is required")
         sys.exit(2)
 
@@ -320,41 +199,8 @@ def validate_args(args) -> argparse.Namespace:
     return args
 
 
-def get_headers(mode: str, custom_ext: str | None) -> list[str]:
-    """
-    Get headers for dataframe
-
-    Args:
-        mode: Short/Long/Hybrid (args.mode)
-
-    Returns:
-        List columns headers for dataframe
-    """
-    if mode == "short":
-        return ["ID", "R1", "R2"]
-    if mode == "long":
-        return ["ID", "long_fastq", "genome_size"]
-    if mode == "hybrid":
-        return ["ID", "R1", "R2", "long_fastq", "genome_size"]
-    if mode == "fasta":
-        return ["ID", "fasta"]
-    if mode == "custom":
-        header = custom_ext[1:] if custom_ext.startswith(".") else custom_ext
-        return ["ID", header]
-
-
 def walk(root: Path, max_depth: int, file_type: str, custom_ext: str | None) -> list[Path]:
-    """
-    Search director(y/ies) for {file_type} files
-
-    Args:
-        root: Path to root directory
-        max_depth: Max depth for recursive file search
-        file_type: Type of files to search for (fastq/fasta)
-
-    Returns:
-        fast_files: List of {file_type} files
-    """
+    """Search director(y/ies) for {file_type} files"""
     base_depth = str(root).count(os.sep)
     fast_files = []
 
@@ -409,35 +255,95 @@ def gather_files(args: argparse.Namespace, file_type: str) -> list:
     return file_list
 
 
-def build_df(args: argparse.Namespace, file_list: list) -> pd.DataFrame:
+def strip_ext(name: str, extensions: tuple) -> str:
+    """Remove the longest matching extension from a file name"""
+    for ext in sorted(extensions, key=len, reverse=True):
+        if name.endswith(ext):
+            return name.removesuffix(ext)
+    return name
+
+
+def fastq_row(path: str | Path, mode: str, sample_id: str | None = None) -> dict:
+    """Row for fastq manifests"""
+    path = Path(path)
+    name = strip_ext(path.name, FASTQ_EXT)
+ 
+    if mode == "long":
+        return {"ID": name, "long_fastq": str(path)}
+ 
+    if R1_PATTERN.search(name):
+        read_type = "R1"
+    elif R2_PATTERN.search(name):
+        read_type = "R2"
+    else:
+        read_type = "long_fastq"
+ 
+    if mode != "hybrid":
+        sample_id = R2_PATTERN.sub("", R1_PATTERN.sub("", name))
+ 
+    return {"ID": sample_id, read_type: str(path)}
+
+
+def alt_row(path: str | Path, column: str, extensions: tuple) -> dict:
+    """Row for fasta and custom manifests"""
+    path = Path(path)
+    return {"ID": strip_ext(path.name, extensions), column: str(path)}
+
+
+def estimate_genome_size(path: str, threads: int) -> int | None:
+    """For use in long/hybrid manifests"""
+    try:
+        result = subprocess.run(
+            ["lrge", "-t", f"{threads}", f"{path}"], check=True, text=True, capture_output=True
+        )
+        lines = result.stdout.strip().splitlines()
+        return int(lines[-1])
+    except subprocess.CalledProcessError as e:
+        logging.warning(f"lrge process failed with exit status {e.returncode}: {e.cmd}")
+
+
+def get_headers(mode: str, custom_ext: str | None) -> list[str]:
+    """Get headers for dataframe"""
+    if mode == "short":
+        return ["ID", "R1", "R2"]
+    if mode == "long":
+        return ["ID", "long_fastq", "genome_size"]
+    if mode == "hybrid":
+        return ["ID", "R1", "R2", "long_fastq", "genome_size"]
+    if mode == "fasta":
+        return ["ID", "fasta"]
+    if mode == "custom":
+        header = custom_ext[1:] if custom_ext.startswith(".") else custom_ext
+        return ["ID", header]
+
+
+def build_df(args: argparse.Namespace, files: list) -> pd.DataFrame:
     """Build a DataFrame from all gathered files"""
-    rows = []
-    for f in file_list:
-        if args.mode == "fasta":
-            file = Fasta(path=f)
-        elif args.mode == "custom":
-            file = CustomExt(path=f, ext=args.custom_ext)
-        elif args.mode != "hybrid":
-            file = Fastq(path=f)
-        else:
-            file = Fastq(ID=f[0], path=f[1])
-
-        if args.mode != "fasta" and args.mode != "custom":
-            file.assign_properties(args.mode)
-
-        if args.genome_size:
-            logging.info(f"Estimating genome size for {file.ID}")
-            size = file.estimate_genome_size(args.threads)
-            file.genome_size = size
-
-        rows.append(file.to_dict()) # both Fasta and Fastq classes have 'to_dict' method
-
     headers = get_headers(args.mode, args.custom_ext)
+    rows = []
+    for f in files:
+        if args.mode == "fasta":
+            row = alt_row(f, "fasta", FASTA_EXT)
+        elif args.mode == "custom":
+            row = alt_row(f, headers[1], (f".{headers[1]}",))
+        elif args.mode == "hybrid":
+            sample_id, path = f
+            row = fastq_row(path, args.mode, sample_id)
+        else:
+            row = fastq_row(f, args.mode)
+ 
+        if args.genome_size and "long_fastq" in row:
+            logging.info(f"Estimating genome size for {row['ID']}")
+            row["genome_size"] = estimate_genome_size(row["long_fastq"], args.threads)
+ 
+        rows.append(row)
+ 
     df = pd.DataFrame(rows, columns=headers).sort_values("ID")
     return df
 
 
 def handle_duplicates(df: pd.DataFrame, mode: str, method: str) -> pd.DataFrame:
+    """Workflow for detecting and handling"""
     id_list = df["ID"].to_list()
     id_set = set(id_list)
 
@@ -485,7 +391,7 @@ def handle_duplicates(df: pd.DataFrame, mode: str, method: str) -> pd.DataFrame:
         return manifest_df
     
 
-def manifest_workflow(args):
+def build_manifest(args):
     """
     Step 0: Parse args and setup logging
     Step 1: Collect a list of file paths from all input flags
@@ -532,7 +438,7 @@ def join_manifests(args):
         df = pd.read_csv(manifest)
         dfs.append(df)
     
-    indexed_dfs = [df.set_index('id') for df in dfs]
+    indexed_dfs = [df.set_index('ID') for df in dfs]
     joined_df = pd.concat(indexed_dfs, axis=1, join='outer').reset_index()
 
     outfile = args.outdir / f"{args.name}"
@@ -548,7 +454,7 @@ def main():
     if args.mode == "join":
         join_manifests(args)
     else:
-        manifest_workflow(args)
+        build_manifest(args)
 
 
 if __name__ == "__main__":

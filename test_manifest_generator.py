@@ -1,3 +1,4 @@
+import argparse
 import re
 import subprocess
 from pathlib import Path
@@ -5,7 +6,7 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from manifest_generator import Fastq, handle_duplicates
+from manifest_generator import build_df, fastq_row, handle_duplicates
 
 # ─────────────────────────────────────────────
 # Fixtures
@@ -71,58 +72,34 @@ def hybrid_df():
 # ─────────────────────────────────────────────
 
 
-class TestFastq:
-    def test_get_id_r1(self):
-        f = Fastq(path=SHORT_R1)
-        f._get_id()
-        assert f.ID == "sampleA"
+class TestFastqRow:
+    @pytest.mark.parametrize(
+        "path, read_type, sample_id",
+        [
+            (SHORT_R1, "R1", "sampleA"),
+            (SHORT_R2, "R2", "sampleA"),
+            (LONG_1, "long_fastq", "sampleA"),
+            (SHORT_R1_S2, "R1", "sampleB"),
+        ],
+    )
+    def test_short_mode(self, path, read_type, sample_id):
+        assert fastq_row(path, "short") == {"ID": sample_id, read_type: str(path)}
 
-    def test_get_id_r2(self):
-        f = Fastq(SHORT_R2)
-        f._get_id()
-        assert f.ID == "sampleA"
+    def test_long_mode(self):
+        assert fastq_row(LONG_2, "long") == {"ID": "sampleB", "long_fastq": str(LONG_2)}
 
-    def test_get_id_long(self):
-        f = Fastq(LONG_1)
-        f._get_id()
-        assert f.ID == "sampleA"
+    def test_long_mode_ignores_read_suffix(self):
+        row = fastq_row("barcode_1.fastq.gz", "long")
+        assert row == {"ID": "barcode_1", "long_fastq": "barcode_1.fastq.gz"}
 
-    def test_detect_read_type_r1(self):
-        assert Fastq(SHORT_R1)._detect_read_type() == "R1"
+    def test_hybrid_keeps_given_id(self):
+        row = fastq_row(HYBRID_R1, "hybrid", "sample_1")
+        assert row == {"ID": "sample_1", "R1": str(HYBRID_R1)}
 
-    def test_detect_read_type_r2(self):
-        assert Fastq(SHORT_R2)._detect_read_type() == "R2"
-
-    def test_detect_read_type_long(self):
-        assert Fastq(LONG_1)._detect_read_type() == "long_fastq"
-
-    def test_assign_properties_short_r1(self):
-        f = Fastq(SHORT_R1_S2)
-        f.assign_properties("short")
-        assert f.R1 == SHORT_R1_S2
-        assert f.R2 is None
-        assert f.long_fastq is None
-        assert f.ID == "sampleB"
-
-    def test_assign_properties_long(self):
-        f = Fastq(LONG_2)
-        f.assign_properties("long")
-        assert f.long_fastq == LONG_2
-        assert f.R1 is None
-        assert f.R2 is None
-        assert f.ID == "sampleB"
-
-    def test_assign_properties_hybrid_skips_id(self):
-        """In hybrid mode, ID is pre-assigned and should not be overwritten"""
-        f = Fastq(path=HYBRID_R1, ID="sample_1")
-        f.assign_properties("hybrid")
-        assert f.ID == "sample_1"
-        assert f.R1 == HYBRID_R1
-
-    def test_to_dict_keys(self):
-        f = Fastq(SHORT_R1)
-        d = f.to_dict()
-        assert set(d.keys()) == {"ID", "R1", "R2", "long_fastq", "genome_size"}
+    def test_build_df_columns(self):
+        args = argparse.Namespace(mode="hybrid", custom_ext=None, genome_size=False)
+        df = build_df(args, [("sample_1", HYBRID_R1)])
+        assert list(df.columns) == ["ID", "R1", "R2", "long_fastq", "genome_size"]
 
 
 # ─────────────────────────────────────────────
@@ -322,6 +299,19 @@ class TestInputOptions:
 
         manifest = self.run_manifest(tmp_path, ["--mode", "hybrid", "--from_paths_id", str(paths_file)])
         self.assert_manifest(manifest, ["ID", "R1", "R2", "long_fastq", "genome_size"], ["sampleA", "sampleB"])
+
+    def test_custom_from_dir(self, tmp_path):
+        (tmp_path / "sampleA.gff3").touch()
+        manifest = self.run_manifest(tmp_path, ["--from_dir", str(tmp_path), "--mode", "custom", "-c", ".gff3"])
+        self.assert_manifest(manifest, ["ID", "gff3"], ["sampleA"])
+
+    def test_join(self, tmp_path):
+        (tmp_path / "a.csv").write_text("ID,fasta\nsampleA,a.fasta\n")
+        (tmp_path / "b.csv").write_text("ID,gff3\nsampleA,a.gff3\n")
+        manifest = self.run_manifest(
+            tmp_path, ["--mode", "join", "--manifests", str(tmp_path / "a.csv"), str(tmp_path / "b.csv")]
+        )
+        self.assert_manifest(manifest, ["ID", "fasta", "gff3"], ["sampleA"])
 
     # TODO Need to mock the lgre tool to output a genome size (probably with a fake file fixture)
     # def test_genome_size_prediction(self, tmp_path):
