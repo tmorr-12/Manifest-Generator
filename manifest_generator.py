@@ -428,8 +428,6 @@ def build_manifest(args):
 
     df.to_csv(outfile, index=False)
 
-    logging.info("Done! Thank you for using manifest generator")
-
 
 def join_manifests(args):
     """Inner join multiple manifests based on ID"""
@@ -438,10 +436,13 @@ def join_manifests(args):
         df = pd.read_csv(manifest)
         dfs.append(df)
     
+    logging.info(f"Joining {len(dfs)} manifests by matching ID's")
+
     indexed_dfs = [df.set_index('ID') for df in dfs]
-    joined_df = pd.concat(indexed_dfs, axis=1, join='outer').reset_index()
+    joined_df = pd.concat(indexed_dfs, axis=1, join='inner').reset_index()
 
     outfile = args.outdir / f"{args.name}"
+    logging.info(f"Saving combined manifest to {outfile}")
     joined_df.to_csv(outfile, index=False)
 
 
@@ -456,6 +457,7 @@ def main():
     else:
         build_manifest(args)
 
+    logging.info("Done! Thank you for using manifest generator")
 
 if __name__ == "__main__":
     main()
